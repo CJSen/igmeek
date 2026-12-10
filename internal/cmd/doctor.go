@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/CJSen/igmeek/internal/auth"
 	"github.com/CJSen/igmeek/internal/config"
+	"github.com/CJSen/igmeek/internal/fname"
 	"github.com/CJSen/igmeek/internal/gh"
 	"github.com/CJSen/igmeek/internal/store"
 )
@@ -34,7 +36,7 @@ func (a *App) newDoctorCmd() *cobra.Command {
 	var fix, probeImage bool
 	cmd := &cobra.Command{
 		Use:   "doctor",
-		Short: "站点体检 8 项",
+		Short: "站点体检 9 项",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ws, cfg, err := a.workspace()
@@ -61,6 +63,48 @@ func (a *App) runDoctor(ctx context.Context, ws string, cfg *config.Config, prob
 	var checks []Check
 	add := func(name, status, detail, hint string) {
 		checks = append(checks, Check{Name: name, Status: status, Detail: detail, Hint: hint})
+	}
+
+	// ⑨ runs first because it needs no network: a workspace holding two copies
+	// of one post is broken no matter what the repo says. Normalizing is safe
+	// (identical bodies are dropped, moves are reversible), so whatever is left
+	// here is a genuine conflict only a human can settle.
+	a.normalizeLayout(ws, cfg)
+	postFiles := markdownFiles(cfg.PostsDir(ws))
+	closedFiles := markdownFiles(cfg.ClosedDir(ws))
+	var draftsWithIssue []string
+	for _, p := range markdownFiles(cfg.DraftsDir(ws)) {
+		doc := parseFile(p)
+		// An open issue without labels is *supposed* to live in drafts/, so it
+		// is not a problem. A draft that has labels, or is closed, should have
+		// been moved already: whatever is left is a body conflict.
+		if doc.Issue > 0 && (len(doc.Labels) > 0 || strings.EqualFold(doc.State, "closed")) {
+			draftsWithIssue = append(draftsWithIssue, fname.Relative(ws, p))
+		}
+	}
+	dups := issueDuplicates(cfg.PostsDir(ws), cfg.ClosedDir(ws), cfg.DraftsDir(ws))
+	var orphans []string
+	if idx, err := a.index(ws, cfg); err == nil && idx != nil {
+		for _, e := range idx.Posts {
+			if e.File == "" || !fileExists(filepath.Join(ws, filepath.FromSlash(e.File))) {
+				orphans = append(orphans, "#"+strconv.Itoa(e.Issue))
+			}
+		}
+	}
+	switch {
+	case len(draftsWithIssue) > 0:
+		add("⑨ 本地文件一致性", statusFail,
+			"草稿区还有已发布/已下架的文件: "+strings.Join(draftsWithIssue, "、"),
+			"它们与目标目录里的副本正文不同，无法判断哪份是新版：比对后删掉一份，或把它当作新草稿重新写标题")
+	case len(dups) > 0:
+		add("⑨ 本地文件一致性", statusFail, "同一 issue 存在多个文件: "+strings.Join(dups, "；"),
+			"保留较新的一份，删掉另一个；文件名前缀就是 issue 号，可直接对照 igmeek list")
+	case len(orphans) > 0:
+		add("⑨ 本地文件一致性", statusWarn, "索引指向不存在的文件: "+strings.Join(orphans, "、"),
+			"跑 igmeek doctor --fix 清理，或 igmeek pull 重建；文件名本身带 issue 号，索引丢了也能找回")
+	default:
+		add("⑨ 本地文件一致性", statusOK,
+			fmt.Sprintf("%d 篇已发布 + %d 篇已下架，每篇恰好一个文件", len(postFiles), len(closedFiles)), "")
 	}
 
 	c, err := a.github()
@@ -188,8 +232,8 @@ func (a *App) runDoctor(ctx context.Context, ws string, cfg *config.Config, prob
 		add("⑧ 附件通道", statusWarn, "没有上传历史，静态判断无法证明可用", "跑一次 igmeek doctor --probe-image（会消耗一次上传额度）")
 	}
 
-	if a.cred.Source == auth.FromGH {
-		add("说明", statusOK, auth.SourceNote(auth.FromGH), "")
+	if note := auth.SourceNote(a.cred.Source); note != "" {
+		add("说明", statusOK, note, "")
 	}
 	return checks, nil
 }
@@ -240,6 +284,37 @@ func firstFailure(checks []Check) error {
 }
 
 func (a *App) applyFixes(ctx context.Context, ws string, cfg *config.Config, checks []Check) []Check {
+	// ⑨ with only stale index entries is repairable: the files are the truth.
+	for i, ch := range checks {
+		if ch.Name != "⑨ 本地文件一致性" || ch.Status != statusWarn {
+			continue
+		}
+		idx, err := store.LoadIndex(cfg.StateDir(ws))
+		if err != nil {
+			continue
+		}
+		kept := idx.Posts[:0]
+		removed := 0
+		for _, e := range idx.Posts {
+			if e.File == "" || !fileExists(filepath.Join(ws, filepath.FromSlash(e.File))) {
+				removed++
+				continue
+			}
+			kept = append(kept, e)
+		}
+		idx.Posts = kept
+		if removed == 0 {
+			continue
+		}
+		if a.DryRun {
+			checks[i] = Check{Name: ch.Name, Status: statusOK, Detail: fmt.Sprintf("[dry-run] 将清理 %d 条失效索引", removed)}
+			continue
+		}
+		if err := idx.Save(); err == nil {
+			checks[i] = Check{Name: ch.Name, Status: statusOK, Detail: fmt.Sprintf("已清理 %d 条失效索引", removed)}
+		}
+	}
+
 	c, err := a.github()
 	if err != nil {
 		return checks
@@ -257,23 +332,28 @@ func (a *App) applyFixes(ctx context.Context, ws string, cfg *config.Config, che
 			continue
 		}
 		have := map[string]bool{}
+		usedColors := make([]string, 0, len(labels))
 		for _, l := range labels {
 			have[l.Name] = true
+			usedColors = append(usedColors, l.Color)
 		}
 		var created []string
 		for _, want := range cfg.Publish.DefaultLabels {
 			if have[want] {
 				continue
 			}
+			color := newLabelColor(usedColors)
 			if a.DryRun {
-				created = append(created, want+"（dry-run）")
+				created = append(created, fmt.Sprintf("%s（#%s，dry-run）", want, color))
+				usedColors = append(usedColors, color)
 				continue
 			}
 			if _, err := c.Post(ctx, "/repos/"+owner+"/"+name+"/labels",
-				map[string]string{"name": want, "color": "ededed"}, nil); err != nil {
+				map[string]string{"name": want, "color": color}, nil); err != nil {
 				continue
 			}
-			created = append(created, want)
+			usedColors = append(usedColors, color)
+			created = append(created, fmt.Sprintf("%s（#%s）", want, color))
 		}
 		if len(created) > 0 {
 			checks[i] = Check{Name: ch.Name, Status: statusOK, Detail: "已创建标签: " + strings.Join(created, "、")}

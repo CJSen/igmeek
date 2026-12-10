@@ -36,7 +36,7 @@ func (a *App) newListCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "本地草稿 / 已发布 / 远端差异",
+		Short: "本地草稿 / 已发布 / 已下架 / 远端差异",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ws, cfg, err := a.workspace()
@@ -75,19 +75,21 @@ func (a *App) newListCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&draftsOnly, "draft", false, "只看草稿")
 	cmd.Flags().StringVar(&labelF, "label", "", "按标签过滤")
-	cmd.Flags().StringVar(&statusF, "status", "", "按状态过滤: draft / published / remote")
+	cmd.Flags().StringVar(&statusF, "status", "", "按状态过滤: draft / published / closed / remote")
 	cmd.Flags().IntVar(&limit, "limit", 0, "最多显示多少条")
 	cmd.Flags().StringVar(&sortBy, "sort", "issue", "排序: issue / title / status")
 	return cmd
 }
 
 func (a *App) collectRows(ctx context.Context, ws string, cfg *config.Config, draftsOnly bool) ([]listRow, string, error) {
-	idx, err := store.LoadIndex(cfg.StateDir(ws))
+	idx, err := a.index(ws, cfg)
 	if err != nil {
 		return nil, "", err
 	}
+	a.normalizeLayout(ws, cfg)
 
 	var rows []listRow
+	seenIssue := map[int]bool{}
 	// drafts
 	entries, _ := os.ReadDir(cfg.DraftsDir(ws))
 	for _, e := range entries {
@@ -96,6 +98,11 @@ func (a *App) collectRows(ctx context.Context, ws string, cfg *config.Config, dr
 		}
 		path := filepath.Join(cfg.DraftsDir(ws), e.Name())
 		doc := parseFile(path)
+		if doc.Issue > 0 {
+			// A remote issue without labels is a draft locally: it owns an
+			// issue number but is invisible on the site.
+			seenIssue[doc.Issue] = true
+		}
 		rows = append(rows, listRow{
 			Status: "draft",
 			Issue:  doc.Issue,
@@ -108,19 +115,45 @@ func (a *App) collectRows(ctx context.Context, ws string, cfg *config.Config, dr
 		return rows, "", nil
 	}
 
-	// published (index + files on disk)
-	seenIssue := map[int]bool{}
+	// published and closed: the directory is the truth now. The issue prefix
+	// in the filename carries the identity, so the index is only a cache for
+	// the URL and for the state that only the remote knows.
+	byIssue := map[int]store.Entry{}
 	for _, entry := range idx.Posts {
-		seenIssue[entry.Issue] = true
-		rows = append(rows, listRow{
-			Status: "published",
-			Issue:  entry.Issue,
-			Title:  entry.Title,
-			Labels: entry.Labels,
-			File:   entry.File,
-			State:  entry.State,
-			Remote: entry.URL,
-		})
+		byIssue[entry.Issue] = entry
+	}
+	for _, dir := range []struct {
+		path   string
+		status string
+	}{
+		{cfg.PostsDir(ws), "published"},
+		{cfg.ClosedDir(ws), "closed"},
+	} {
+		for _, p := range markdownFiles(dir.path) {
+			doc := parseFile(p)
+			if doc.Issue <= 0 {
+				continue
+			}
+			seenIssue[doc.Issue] = true
+			entry := byIssue[doc.Issue]
+			labels := doc.Labels
+			if len(labels) == 0 {
+				labels = entry.Labels
+			}
+			state := doc.State
+			if state == "" {
+				state = entry.State
+			}
+			rows = append(rows, listRow{
+				Status: dir.status,
+				Issue:  doc.Issue,
+				Title:  firstNonEmpty(doc.Title, fname.SlugFromPostName(filepath.Base(p))),
+				Labels: labels,
+				File:   fname.Relative(ws, p),
+				State:  state,
+				Remote: entry.URL,
+			})
+		}
 	}
 
 	note := ""
@@ -222,6 +255,8 @@ func statusLabel(s string) string {
 		return "草稿"
 	case "published":
 		return "已发布"
+	case "closed":
+		return "已下架"
 	case "remote":
 		return "远端差异"
 	}

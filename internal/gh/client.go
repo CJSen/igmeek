@@ -33,6 +33,9 @@ type Client struct {
 	resetAt   time.Time
 	verbose   bool
 	logf      func(format string, a ...any)
+	// noteF carries user-visible one-liners that are not debug detail but
+	// explain a pause (a retry, a rate-limit wait).
+	noteF func(format string, a ...any)
 }
 
 func New(token string) *Client {
@@ -42,6 +45,16 @@ func New(token string) *Client {
 		APIBase:    DefaultAPIBase,
 		UploadBase: DefaultUploadBase,
 		remaining:  -1,
+	}
+}
+
+// SetNote routes one-line user-facing remarks (retries, waits) somewhere
+// visible without --verbose.
+func (c *Client) SetNote(logf func(format string, a ...any)) { c.noteF = logf }
+
+func (c *Client) note(format string, a ...any) {
+	if c.noteF != nil {
+		c.noteF(format, a...)
 	}
 }
 

@@ -48,7 +48,8 @@ func (a *App) newBuildCmd() *cobra.Command {
 	}
 }
 
-// dispatchAndWait triggers a workflow_dispatch build and follows the run.
+// dispatchAndWait triggers a workflow_dispatch build and follows the run. It is
+// the only place igmeek starts a build: management commands just remind.
 func (a *App) dispatchAndWait(ctx context.Context, c *gh.Client, owner, name string, cfg interface{ Branch() string }) (*gh.Run, error) {
 	wf, err := c.PickWorkflow(ctx, owner, name)
 	if err != nil {
@@ -124,10 +125,10 @@ func (a *App) waitForRun(ctx context.Context, c *gh.Client, owner, name, event s
 	}
 }
 
-// afterWrite is the shared tail of every command that changes remote state but
-// does not fire the issues trigger: labels, close/reopen, pin. Without it the
-// site silently never updates.
-func (a *App) afterWrite(ctx context.Context, c *gh.Client, owner, name string, cfg interface{ Branch() string }) error {
-	_, err := a.dispatchAndWait(ctx, c, owner, name, cfg)
-	return err
+// remindBuild is the shared tail of every management command. They used to
+// dispatch a build; that is what gets accounts rate-limited, so now they only
+// say what changed and what to run instead. --no-wait no longer has anything
+// to suppress here.
+func (a *App) remindBuild() {
+	a.IO.Step("· 未触发构建：远端已改，站点仍是旧的。要更新执行 igmeek build（或到仓库 Actions 手动 Run workflow）")
 }

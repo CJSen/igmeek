@@ -4,7 +4,9 @@
 package store
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,6 +27,11 @@ type Entry struct {
 type Index struct {
 	Posts []Entry `json:"posts"`
 
+	// Recovered is set when index.json could not be parsed: the broken file is
+	// moved aside and the index continues empty instead of blocking every
+	// command that needs it.
+	Recovered string `json:"-"`
+
 	path string
 	mu   sync.Mutex
 }
@@ -38,21 +45,58 @@ func LoadIndex(stateDir string) (*Index, error) {
 		}
 		return nil, err
 	}
-	if len(data) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return idx, nil
 	}
-	if err := json.Unmarshal(data, idx); err != nil {
-		return nil, err
+	// index.json is written as a bare array; tolerate {"posts": [...]} too so
+	// either shape loads. A shape mismatch used to abort publish with
+	// "cannot unmarshal array into Go value of type store.Index".
+	if trimmed[0] == '[' {
+		var posts []Entry
+		if err := json.Unmarshal(trimmed, &posts); err == nil {
+			idx.Posts = posts
+			idx.normalize()
+			return idx, nil
+		}
+	} else if err := json.Unmarshal(trimmed, idx); err == nil {
+		idx.normalize()
+		return idx, nil
 	}
-	idx.path = filepath.Join(stateDir, "index.json")
+	idx.Posts = nil
+	idx.Recovered = idx.quarantine(data)
 	return idx, nil
+}
+
+// normalize drops entries that carry no issue number, which can only be junk.
+func (i *Index) normalize() {
+	kept := i.Posts[:0]
+	for _, e := range i.Posts {
+		if e.Issue > 0 {
+			kept = append(kept, e)
+		}
+	}
+	i.Posts = kept
+}
+
+// quarantine moves an unreadable index aside and returns its new path.
+func (i *Index) quarantine(data []byte) string {
+	backup := i.path + ".corrupt-" + time.Now().Format("20060102-150405")
+	if err := os.WriteFile(backup, data, 0o644); err != nil {
+		return ""
+	}
+	_ = os.Remove(i.path)
+	return backup
 }
 
 func (i *Index) Save() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	sort.Slice(i.Posts, func(a, b int) bool { return i.Posts[a].Issue < i.Posts[b].Issue })
-	return writeJSON(i.path, i.Posts)
+	if err := writeJSON(i.path, i.Posts); err != nil {
+		return fmt.Errorf("写入 %s 失败: %w", i.path, err)
+	}
+	return nil
 }
 
 func (i *Index) FindByIssue(issue int) (Entry, bool) {
@@ -97,7 +141,11 @@ type ImageRecord struct {
 // generated uuid, so content hash is the only possible key.
 type Images struct {
 	Repos map[string]map[string]ImageRecord `json:"repos"`
-	Daily map[string]int                    `json:"daily_uploads"`
+	// Paths records the sha last uploaded for a given markdown path, so a
+	// changed image can be reported ("内容已变，重新上传") instead of silently
+	// burning another upload with no explanation.
+	Paths map[string]map[string]string `json:"paths,omitempty"`
+	Daily map[string]int               `json:"daily_uploads"`
 
 	path string
 	mu   sync.Mutex
@@ -120,6 +168,9 @@ func LoadImages(stateDir string) (*Images, error) {
 	}
 	if im.Repos == nil {
 		im.Repos = map[string]map[string]ImageRecord{}
+	}
+	if im.Paths == nil {
+		im.Paths = map[string]map[string]string{}
 	}
 	if im.Daily == nil {
 		im.Daily = map[string]int{}
@@ -149,6 +200,31 @@ func (im *Images) Put(repo, sha string, rec ImageRecord) {
 	im.Daily[time.Now().Format("2006-01-02")]++
 }
 
+// PathSha reports which sha a markdown path last uploaded. A hit with a
+// different sha than the file on disk means the image itself changed.
+func (im *Images) PathSha(repo, key string) (string, bool) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	recs, ok := im.Paths[repo]
+	if !ok {
+		return "", false
+	}
+	sha, ok := recs[key]
+	return sha, ok
+}
+
+func (im *Images) PutPath(repo, key, sha string) {
+	im.mu.Lock()
+	defer im.mu.Unlock()
+	if im.Paths == nil {
+		im.Paths = map[string]map[string]string{}
+	}
+	if im.Paths[repo] == nil {
+		im.Paths[repo] = map[string]string{}
+	}
+	im.Paths[repo][key] = sha
+}
+
 func (im *Images) TodayCount() int {
 	im.mu.Lock()
 	defer im.mu.Unlock()
@@ -156,6 +232,10 @@ func (im *Images) TodayCount() int {
 }
 
 func (im *Images) Save() error {
+	// A zero-value Images (tests, dry runs) has nothing to write to.
+	if im.path == "" {
+		return nil
+	}
 	im.mu.Lock()
 	defer im.mu.Unlock()
 	// Keep only the recent daily counters; older ones have no meaning.

@@ -3,6 +3,7 @@ package gh
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 type Kind string
@@ -28,6 +29,10 @@ type Error struct {
 	Message string `json:"message,omitempty"`
 	Hint    string `json:"hint,omitempty"`
 	Err     error  `json:"-"`
+
+	// RetryAfter carries the server's Retry-After hint so a retry loop can wait
+	// exactly as long as asked instead of guessing.
+	RetryAfter time.Duration `json:"-"`
 }
 
 func (e *Error) Error() string {
@@ -47,6 +52,17 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error { return e.Err }
+
+// Retryable says whether the same request may reasonably be repeated. Only
+// failures that prove nothing was processed qualify: a 5xx, a rate limit, or a
+// transport error. A 4xx means the request itself is wrong.
+func (e *Error) Retryable() bool {
+	switch e.Kind {
+	case KindServer, KindRateLimit, KindNetwork:
+		return true
+	}
+	return e.Status >= 500
+}
 
 // LocalError builds an error the user can act on without any HTTP involved.
 func LocalError(hint string, format string, a ...any) *Error {

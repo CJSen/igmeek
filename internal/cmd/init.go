@@ -16,11 +16,17 @@ import (
 
 func (a *App) newInitCmd() *cobra.Command {
 	var noDoctor, forcePull, noPull bool
+	var token string
 	cmd := &cobra.Command{
 		Use:   "init [dir]",
 		Short: "绑定站点仓库、体检、生成 igmeek.toml",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// Token first: nothing below can be checked without it, and asking
+			// for the repo before the token only produces a dead end.
+			if err := a.acquireToken(cmd.Context(), token); err != nil {
+				return err
+			}
 			dir := "."
 			if len(args) == 1 {
 				dir = args[0]
@@ -32,6 +38,7 @@ func (a *App) newInitCmd() *cobra.Command {
 			return a.runInit(cmd.Context(), abs, noDoctor, forcePull, noPull)
 		},
 	}
+	cmd.Flags().StringVar(&token, "token", "", "直接提供 token（否则先读环境变量/钥匙串，再交互粘贴）")
 	cmd.Flags().BoolVar(&noDoctor, "no-doctor", false, "跳过首次体检")
 	cmd.Flags().BoolVar(&forcePull, "pull", false, "强制拉取历史文章")
 	cmd.Flags().BoolVar(&noPull, "no-pull", false, "不拉取历史文章")
@@ -64,7 +71,7 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 	}
 	a.ws = ws
 
-	// 1. Which repo.
+	// 1. Which repo. Accepts owner/name or any GitHub URL shape.
 	repoSpec := a.RepoOverride
 	if repoSpec == "" {
 		repoSpec = cfg.Site.Repo
@@ -73,16 +80,20 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 		if a.Yes {
 			return gh.LocalError("非交互模式必须给出仓库", "缺少 --repo owner/name")
 		}
-		answer, err := a.IO.Ask("站点仓库（owner/name）")
+		answer, err := a.IO.Ask("站点仓库（owner/name 或 https://github.com/owner/name）")
 		if err != nil || answer == "" {
-			return gh.LocalError("仓库是必填项", "没有输入仓库")
+			return gh.LocalError("仓库是必填项，可加 --repo owner/name", "没有输入仓库")
 		}
 		repoSpec = answer
 	}
-	cfg.Site.Repo = repoSpec
+	normalized, err := config.NormalizeRepoSpec(repoSpec)
+	if err != nil {
+		return gh.LocalError("换成 owner/name 或 https://github.com/owner/name", "仓库地址无法识别: %v", err)
+	}
+	cfg.Site.Repo = normalized
 	owner, name, err := cfg.OwnerRepo()
 	if err != nil {
-		return gh.LocalError("格式应为 owner/name", "%v", err)
+		return gh.LocalError("site.repo 应形如 owner/name", "%v", err)
 	}
 
 	c, err := a.github()
@@ -167,7 +178,7 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 	}
 
 	// 6. Local workspace. Existing directories are left alone.
-	for _, d := range []string{cfg.DraftsDir(ws), cfg.PostsDir(ws), cfg.ImagesDir(ws), cfg.StateDir(ws)} {
+	for _, d := range append(cfg.ArticleDirs(ws), cfg.ImagesDir(ws), cfg.StateDir(ws)) {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return gh.LocalError("检查目录权限", "创建 %s 失败: %v", d, err)
 		}
@@ -182,14 +193,7 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 	}
 	a.IO.Step("✓ 工作区已就绪: %s", ws)
 
-	// 7. Editor integration, best effort.
-	if err := ensureVSCodeSettings(ws, cfg.Paths.Images); err != nil {
-		a.IO.Warnf("写入 .vscode/settings.json 失败: %v", err)
-	} else {
-		a.IO.Step("· 已配置 VS Code 粘贴图片落点: %s/", cfg.Paths.Images)
-	}
-
-	// 8. History.
+	// 7. History.
 	pulled := 0
 	shouldPull := !noPull && !a.Yes && !a.JSON
 	if forcePull {
@@ -205,6 +209,9 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 		} else {
 			pulled = stats.Written
 			a.IO.Step("✓ 已拉取 %d 篇（跳过 %d 篇本地已存在）", stats.Written, stats.Skipped)
+			if stats.Labels > 0 {
+				a.IO.Step("✓ igmeek.toml [labels] 已更新（%d 个可用标签）", stats.Labels)
+			}
 		}
 	}
 
@@ -218,7 +225,7 @@ func (a *App) runInit(ctx context.Context, dir string, noDoctor, forcePull, noPu
 		NextSteps: []string{`igmeek new "我的第一篇"`, "igmeek publish", "igmeek list"},
 	}
 
-	// 9. First checkup.
+	// 8. First checkup.
 	if !noDoctor {
 		checks, err := a.runDoctor(ctx, ws, cfg, false)
 		if err == nil {
@@ -259,31 +266,4 @@ func ensureGitignore(ws string) error {
 	}
 	_, err = f.WriteString(".igmeek/\n")
 	return err
-}
-
-// ensureVSCodeSettings points image paste at the workspace images directory,
-// which is the one thing that makes "paste a screenshot" land in the right place.
-func ensureVSCodeSettings(ws, imagesRel string) error {
-	dir := filepath.Join(ws, ".vscode")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, "settings.json")
-	settings := map[string]any{}
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, &settings)
-	}
-	dest, ok := settings["markdown.copyFiles.destination"].(map[string]any)
-	if !ok {
-		dest = map[string]any{}
-	}
-	if _, exists := dest["**/*"]; !exists {
-		dest["**/*"] = imagesRel + "/${fileName}"
-	}
-	settings["markdown.copyFiles.destination"] = dest
-	data, err := json.MarshalIndent(settings, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
 }

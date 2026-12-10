@@ -1,6 +1,8 @@
 package fm
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -58,6 +60,16 @@ func StripFrontmatter(src string) (string, bool) {
 		}
 	}
 	return strings.TrimPrefix(src, "\ufeff"), false
+}
+
+// BodyFingerprint hashes the body only, ignoring frontmatter and the magic
+// comment that publish rewrites on every run. Two files with the same
+// fingerprint carry the same article; fields that differ are bookkeeping.
+func BodyFingerprint(src string) string {
+	body, _ := StripFrontmatter(src)
+	body = magicRe.ReplaceAllString(body, "")
+	sum := sha256.Sum256([]byte(strings.Join(strings.Fields(body), "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // Parse splits a file into metadata and body.

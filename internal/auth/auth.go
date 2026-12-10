@@ -25,7 +25,6 @@ const (
 	FromEnv      Source = "IGMEEK_TOKEN 环境变量"
 	FromKeychain Source = "系统钥匙串"
 	FromFile     Source = "~/.config/igmeek/token"
-	FromGH       Source = "gh 的登录态（只读复用）"
 	FromNone     Source = ""
 )
 
@@ -47,10 +46,13 @@ func configHome() string {
 
 func configDir() string { return filepath.Join(configHome(), "igmeek") }
 
-func tokenPath() string    { return filepath.Join(configDir(), "token") }
-func loginPath() string    { return filepath.Join(configDir(), "login.json") }
+func tokenPath() string { return filepath.Join(configDir(), "token") }
+func loginPath() string { return filepath.Join(configDir(), "login.json") }
 
-// Resolve walks the documented order: env, keychain, private file, gh hosts.
+// Resolve walks the documented order: env, keychain, private file. There is
+// deliberately no fallback to gh's login state: a token borrowed from another
+// tool cannot be validated here, and a stale gh entry fails with "Bad
+// credentials" that looks exactly like an expired PAT. One token, one owner.
 func Resolve() (Credential, error) {
 	if v := strings.TrimSpace(os.Getenv("IGMEEK_TOKEN")); v != "" {
 		return Credential{Token: v, Source: FromEnv}, nil
@@ -62,9 +64,6 @@ func Resolve() (Credential, error) {
 		if v := strings.TrimSpace(string(data)); v != "" {
 			return Credential{Token: v, Source: FromFile}, nil
 		}
-	}
-	if v := fromGHHosts(); v != "" {
-		return Credential{Token: v, Source: FromGH}, nil
 	}
 	return Credential{}, errors.New("未找到 GitHub token：运行 igmeek login 粘贴一个，或设置 IGMEEK_TOKEN")
 }
@@ -162,61 +161,13 @@ func keychainDelete() error {
 	return cmd.Run()
 }
 
-// keychainGetGeneric reads any generic password entry.
-func keychainGetGeneric(service, account string) string {
-	if runtime.GOOS != "darwin" {
-		return ""
-	}
-	out, err := exec.Command("security", "find-generic-password",
-		"-s", service, "-a", account, "-w").Output()
-	if err != nil {
-		return ""
-	}
-	return string(out)
-}
-
-// fromGHHosts reads gh's own credential without ever writing to it. Newer gh
-// builds keep the token in the macOS keychain instead of hosts.yml, so that is
-// the second place checked.
-func fromGHHosts() string {
-	data, err := os.ReadFile(filepath.Join(configHome(), "gh", "hosts.yml"))
-	if err != nil {
-		return ""
-	}
-	var inGithub bool
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "github.com:") || strings.HasPrefix(line, "  github.com:") {
-			inGithub = true
-			continue
-		}
-		if strings.TrimSpace(line) != "" && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
-			inGithub = false
-		}
-		if !inGithub {
-			continue
-		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "oauth_token:") {
-			return strings.TrimSpace(strings.TrimPrefix(trimmed, "oauth_token:"))
-		}
-		if strings.HasPrefix(trimmed, "user:") {
-			if user := strings.TrimSpace(strings.TrimPrefix(trimmed, "user:")); user != "" {
-				if tok := keychainGetGeneric("gh:github.com", user); strings.TrimSpace(tok) != "" {
-					return strings.TrimSpace(tok)
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // SourceNote describes where the current token came from, for init/doctor.
 func SourceNote(src Source) string {
 	switch src {
-	case FromGH:
-		return "已复用 gh 的登录态（只读，不会修改它）"
 	case FromEnv:
-		return "使用 IGMEEK_TOKEN 环境变量"
+		return "使用 IGMEEK_TOKEN 环境变量（不落盘）"
+	case FromFile:
+		return "使用 ~/.config/igmeek/token（钥匙串不可用时的回落）"
 	default:
 		return ""
 	}

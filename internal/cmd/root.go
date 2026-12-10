@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -76,9 +77,9 @@ func (a *App) root() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "igmeek",
 		Short: "Gmeek 的 GitHub 适配层：校验 → 发布 → 触发构建 → 告诉你成没成",
-		Long: `igmeek 把一篇 markdown 发到一个 Gmeek 站点仓库的 issue，并等构建结果。
+		Long: `igmeek 把一篇 markdown 发到一个 Gmeek 站点仓库的 issue，并触发站点构建。
 
-三条立场：不做编辑器（调用 $EDITOR）、不碰本地 git（全程 GitHub API）、
+三条立场：不做编辑器（要打开编辑器加 --edit）、不碰本地 git（全程 GitHub API）、
 不做自动发布（必须手动触发，规避账号风控）。`,
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -96,6 +97,9 @@ func (a *App) root() *cobra.Command {
 			return nil
 		},
 	}
+	// Help is ordered by the workflow a user actually walks through
+	// (建站 → 写 → 发 → 看 → 同步 → 管 → 诊断 → 账号), not alphabetically.
+	cobra.EnableCommandSorting = false
 
 	pf := root.PersistentFlags()
 	pf.StringVarP(&a.Workdir, "directory", "C", "", "指定工作区目录（默认从当前目录向上找 igmeek.toml）")
@@ -108,22 +112,22 @@ func (a *App) root() *cobra.Command {
 	pf.IntVar(&a.Timeout, "timeout", 180, "等待构建超时（秒）")
 
 	root.AddCommand(
-		a.newVersionCmd(),
-		a.newLoginCmd(),
-		a.newLogoutCmd(),
-		a.newWhoamiCmd(),
-		a.newInitCmd(),
-		a.newDoctorCmd(),
-		a.newNewCmd(),
-		a.newPublishCmd(),
-		a.newListCmd(),
-		a.newPullCmd(),
-		a.newCloseCmd(),
-		a.newReopenCmd(),
-		a.newPinCmd(false),
-		a.newPinCmd(true),
-		a.newLabelCmd(),
-		a.newBuildCmd(),
+		a.newInitCmd(),     // ① 建站
+		a.newNewCmd(),      // ② 写
+		a.newPublishCmd(),  // ③ 发
+		a.newListCmd(),     // ④ 看
+		a.newPullCmd(),     // ⑤ 同步
+		a.newLabelCmd(),    // ⑥ 管：标签
+		a.newCloseCmd(),    // ⑦ 管：下架
+		a.newReopenCmd(),   // ⑧ 管：上线
+		a.newPinCmd(false), // ⑨ 管：置顶
+		a.newPinCmd(true),  // ⑩ 管：取消置顶
+		a.newBuildCmd(),    // ⑪ 手动重建
+		a.newDoctorCmd(),   // ⑫ 诊断
+		a.newWhoamiCmd(),   // ⑬ 账号现状
+		a.newLoginCmd(),    // ⑭ 换 token
+		a.newLogoutCmd(),   // ⑮ 清凭据
+		a.newVersionCmd(),  // ⑯ 版本
 	)
 	return root
 }
@@ -205,12 +209,27 @@ func (a *App) github() (*gh.Client, error) {
 	if a.Verbose {
 		c.SetVerbose(a.IO.Debugf)
 	}
+	if a.IO != nil {
+		c.SetNote(a.IO.Step)
+	}
 	a.client = c
 	return c, nil
 }
 
 func (a *App) stateDir(ws string, cfg *config.Config) string {
 	return cfg.StateDir(ws)
+}
+
+// index loads .igmeek/index.json, warning when the file had to be rebuilt.
+func (a *App) index(ws string, cfg *config.Config) (*store.Index, error) {
+	idx, err := store.LoadIndex(cfg.StateDir(ws))
+	if err != nil {
+		return nil, gh.LocalError("检查 .igmeek/ 目录权限", "读取本地索引失败: %v", err)
+	}
+	if idx.Recovered != "" {
+		a.IO.Warnf("本地索引损坏，已备份为 %s 并重建；跑一次 igmeek pull 可恢复映射", idx.Recovered)
+	}
+	return idx, nil
 }
 
 // waitProgress reports build polling without spamming.
@@ -223,11 +242,18 @@ func (a *App) printSummary() {
 	if err != nil {
 		return
 	}
-	idx, _ := store.LoadIndex(cfg.StateDir(ws))
+	if _, err := a.index(ws, cfg); err != nil {
+		return
+	}
 	drafts := countMarkdown(cfg.DraftsDir(ws))
+	published := countMarkdown(cfg.PostsDir(ws))
+	closed := countMarkdown(cfg.ClosedDir(ws))
 	fmt.Fprintf(a.IO.Err, "\n工作区: %s\n", ws)
 	fmt.Fprintf(a.IO.Err, "站点:   %s  (%s)\n", cfg.Site.Repo, cfg.SiteURL())
-	fmt.Fprintf(a.IO.Err, "草稿:   %d 篇    已发布记录: %d 条\n", drafts, len(idx.Posts))
+	fmt.Fprintf(a.IO.Err, "文章:   %d 篇已发布    %d 篇已下架    %d 篇草稿\n", published, closed, drafts)
+	if len(cfg.Labels.Available) > 0 {
+		fmt.Fprintf(a.IO.Err, "标签:   %s（igmeek.toml [labels]）\n", strings.Join(cfg.Labels.Available, "、"))
+	}
 	fmt.Fprintf(a.IO.Err, "\n下一步: igmeek new \"标题\"  或  igmeek list\n")
 }
 

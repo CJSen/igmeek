@@ -98,6 +98,35 @@ func (p *Printer) Confirm(question string, yes bool) bool {
 	}
 }
 
+// ConfirmDefault asks a yes/no question with an explicit default. --yes forces
+// a yes; a non-tty stdin answers the default instead of guessing, because the
+// dangerous questions are exactly the ones nobody can answer in a pipe.
+func (p *Printer) ConfirmDefault(question string, def, yes bool) bool {
+	if yes {
+		return true
+	}
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return def
+	}
+	hint := "[y/N]"
+	if def {
+		hint = "[Y/n]"
+	}
+	fmt.Fprintf(p.Err, "%s %s ", question, hint)
+	var answer string
+	if _, err := fmt.Fscanln(os.Stdin, &answer); err != nil {
+		return def
+	}
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "":
+		return def
+	case "y", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 // Ask prompts for a line of input on stderr and reads one from stdin.
 func (p *Printer) Ask(question string) (string, error) {
 	fmt.Fprintf(p.Err, "%s: ", question)

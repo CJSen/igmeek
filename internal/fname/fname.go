@@ -3,6 +3,7 @@
 package fname
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,6 +62,45 @@ func Reserve(dir, title, ext string) string {
 func exists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
+}
+
+// PostFileName is the canonical name of a published post. The issue number
+// leads, so the path is a function of the identity: two posts that happen to
+// share a title can never collide, and one post can only ever have one path.
+// A draft (issue 0) keeps the bare slug.
+func PostFileName(issue int, title string) string {
+	slug := Sanitize(title)
+	if issue <= 0 {
+		return slug + ".md"
+	}
+	return fmt.Sprintf("%04d-%s.md", issue, slug)
+}
+
+// ParseIssue reads the leading issue number off a published filename, so a
+// file is self-describing even when .igmeek/index.json is gone. The dash must
+// come early and the prefix must be all digits, which keeps dates and ordinary
+// hyphenated titles from being mistaken for issue numbers.
+func ParseIssue(name string) (int, bool) {
+	base := strings.TrimSuffix(name, ".md")
+	dash := strings.Index(base, "-")
+	if dash <= 0 || dash > 8 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(base[:dash])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// SlugFromPostName drops the issue prefix, giving the title-ish part used for
+// display and for matching a name the user typed.
+func SlugFromPostName(name string) string {
+	base := strings.TrimSuffix(name, ".md")
+	if _, ok := ParseIssue(name); ok {
+		return base[strings.Index(base, "-")+1:]
+	}
+	return base
 }
 
 // Relative returns rel as a workspace-relative slash path for the index file.

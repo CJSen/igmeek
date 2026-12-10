@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -49,20 +50,15 @@ func (a *App) newLoginCmd() *cobra.Command {
 				token = strings.TrimSpace(string(raw))
 			}
 			if token == "" {
-				return gh.LocalError("token 为空", "没有输入 token")
+				return gh.LocalError("重新运行并粘贴 token", "token 为空")
 			}
 
-			c := gh.New(token)
-			me, err := c.Me(cmd.Context())
+			login, where, err := a.storeToken(cmd.Context(), token)
 			if err != nil {
 				return err
 			}
-			where, err := auth.Store(token)
-			if err != nil {
-				return gh.LocalError("检查 ~/.config/igmeek 是否可写", "保存 token 失败: %v", err)
-			}
-			a.IO.Emit(map[string]any{"login": me.Login, "stored": where}, func() {
-				a.IO.Printf("已登录为 %s，token 保存在 %s\n", me.Login, where)
+			a.IO.Emit(map[string]any{"login": login, "stored": where}, func() {
+				a.IO.Printf("已登录为 %s，token 保存在 %s\n", login, where)
 				a.IO.Println("下一步: igmeek init <目录> 绑定站点仓库")
 			})
 			return nil
@@ -70,6 +66,51 @@ func (a *App) newLoginCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&tokenFlag, "token", "", "直接提供 token（会留在 shell 历史里）")
 	return cmd
+}
+
+// acquireToken guarantees a usable token before anything else runs. Inline,
+// env, keychain and gh are tried in that order; only if all are empty does it
+// ask the user to paste one.
+func (a *App) acquireToken(ctx context.Context, inline string) error {
+	if token := strings.TrimSpace(inline); token != "" {
+		_, _, err := a.storeToken(ctx, token)
+		return err
+	}
+	if _, err := auth.Resolve(); err == nil {
+		return nil
+	}
+	if a.Yes || a.JSON || !term.IsTerminal(int(os.Stdin.Fd())) {
+		return gh.LocalError("设置 IGMEEK_TOKEN，或用 igmeek init --token <token>（需 Contents / Issues / Actions: Read and write）",
+			"没有可用的 GitHub token")
+	}
+	a.IO.Step("%s\n", tokenGuide)
+	fmt.Fprintf(a.IO.Err, "\n粘贴 token 后回车（输入不回显）: ")
+	raw, err := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Fprintln(a.IO.Err)
+	if err != nil {
+		return err
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return gh.LocalError("重新运行并粘贴 token", "token 为空")
+	}
+	_, _, err = a.storeToken(ctx, token)
+	return err
+}
+
+// storeToken validates the token against /user, then persists it.
+func (a *App) storeToken(ctx context.Context, token string) (string, string, error) {
+	c := gh.New(token)
+	me, err := c.Me(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	where, err := auth.Store(token)
+	if err != nil {
+		return "", "", gh.LocalError("检查 ~/.config/igmeek 是否可写", "保存 token 失败: %v", err)
+	}
+	a.IO.Step("✓ 已登录为 %s（token 保存在 %s）", me.Login, where)
+	return me.Login, where, nil
 }
 
 func (a *App) newLogoutCmd() *cobra.Command {
@@ -141,8 +182,8 @@ func (a *App) newWhoamiCmd() *cobra.Command {
 				if ownerLine != "" {
 					a.IO.Warnf("%s", ownerLine)
 				}
-				if a.cred.Source == auth.FromGH {
-					a.IO.Println(auth.SourceNote(a.cred.Source))
+				if note := auth.SourceNote(a.cred.Source); note != "" {
+					a.IO.Println(note)
 				}
 				a.IO.Println("说明:   fine-grained token 的写入类权限无法预检，首次发布时才确认")
 			})

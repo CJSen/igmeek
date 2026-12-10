@@ -16,10 +16,10 @@ import (
 
 func (a *App) newNewCmd() *cobra.Command {
 	var labels []string
-	var fromStdin bool
+	var fromStdin, edit bool
 	cmd := &cobra.Command{
 		Use:   "new <标题>",
-		Short: "新建草稿并打开编辑器",
+		Short: "新建草稿文件（默认不带标签，不自动打开编辑器）",
 		Args:  cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ws, cfg, err := a.workspace()
@@ -36,15 +36,20 @@ func (a *App) newNewCmd() *cobra.Command {
 			}
 			target := fname.Reserve(drafts, title, ".md")
 
+			// 默认不给标签：Gmeek 会跳过无标签的 issue，标签是作者对外的
+			// 一次显式声明，不该由模板替他猜。没有标签时正文第一屏留一段
+			// 提示（publish 时自动删除），先写内容也不会忘记补。
 			use := labels
+			hint := ""
 			if len(use) == 0 {
-				use = cfg.Publish.DefaultLabels
+				hint = fm.NoLabelHint(cfg.Labels.Available)
 			}
 			doc := fm.Doc{
 				Title:  title,
 				Labels: use,
 				Date:   time.Now().Format("2006-01-02 15:04"),
 				Extra:  map[string]string{},
+				Body:   hint,
 			}
 			content := doc.Render()
 
@@ -54,6 +59,9 @@ func (a *App) newNewCmd() *cobra.Command {
 					return err
 				}
 				doc.Body = strings.TrimLeft(string(body), "\n")
+				if hint != "" {
+					doc.Body = hint + "\n\n" + doc.Body
+				}
 				content = doc.Render()
 			}
 
@@ -67,8 +75,13 @@ func (a *App) newNewCmd() *cobra.Command {
 			}
 			rel := fname.Relative(ws, target)
 			a.IO.Step("✓ 已创建 %s", rel)
+			if hint != "" {
+				a.IO.Step("· 没有标签：正文里有提示，补好 labels 再 igmeek publish（publish 会再问你一次）")
+			}
 
-			if !fromStdin && !a.JSON {
+			// Creating a file is the whole job; opening an editor is opt-in
+			// (--edit) so scripts and CI never block on a TUI.
+			if edit && !fromStdin && !a.JSON {
 				if err := openEditor(target); err != nil {
 					a.IO.Warnf("打开编辑器失败: %v", err)
 				}
@@ -82,6 +95,7 @@ func (a *App) newNewCmd() *cobra.Command {
 	}
 	cmd.Flags().StringSliceVarP(&labels, "label", "l", nil, "标签，可重复或用逗号分隔")
 	cmd.Flags().BoolVar(&fromStdin, "stdin", false, "从标准输入读正文，不打开编辑器")
+	cmd.Flags().BoolVar(&edit, "edit", false, "创建后用 $EDITOR 打开")
 	return cmd
 }
 
